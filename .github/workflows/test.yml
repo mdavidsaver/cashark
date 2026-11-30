@@ -2,10 +2,13 @@ name: Test cashark
 
 on: [push, pull_request]
 
+permissions: {}
+
 jobs:
     test:
         name: Test
-        runs-on: ubuntu-latest
+        # note: tshark packaged with ubuntu-26.04 is not able to read .lua (from unprivileged?)
+        runs-on: ubuntu-24.04
         steps:
             - uses: actions/checkout@v7
 
