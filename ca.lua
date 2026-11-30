@@ -381,7 +381,10 @@ local function decodeheader(buf)
   local hlen=16
   if msglen:uint()==0xffff and dcount:uint()==0
   then
-    if(buf:len()<24) then return buf:len()-24 end -- TODO: better handling of truncated/invalid
+    if(buf:len()<24)
+    then -- incomplete header, caller must check hlen first
+      return nil, nil, 24
+    end
     msglen = buf(16,4)
     dcount = buf(20,4)
     hlen=24
@@ -393,7 +396,11 @@ end
 -- returns number of bytes consumed or a negative number giving
 -- the number of bytes needed to complete the message
 local function decode (buf, pkt, root)
-  if buf:len()<16 then return -DESEGMENT_ONE_MORE_SEGMENT end
+  if buf:len() < 16
+  then
+    -- insufficient for short header
+    return -DESEGMENT_ONE_MORE_SEGMENT
+  end
     
   local cmd = buf(0,2)
   local msglen
@@ -401,19 +408,23 @@ local function decode (buf, pkt, root)
   local hlen
   
   msglen, dcount, hlen = decodeheader(buf)
-  --print("CA header "..hlen.." with "..msglen:uint())
-  
-  if buf:len()<hlen+msglen:uint()
+  if buf:len() < hlen
   then
-    -- incomplete message, wait for remain body
-    return (buf:len()-(hlen+msglen:uint()))
+    -- insufficient for extended header
+    return -DESEGMENT_ONE_MORE_SEGMENT
+  end
+
+  if buf:len() < hlen+msglen:uint()
+  then
+    -- incomplete message body
+    return buf:len() - hlen - msglen:uint()
   end
 
   local t = root:add(ca, buf(0,hlen+msglen:uint()))
 
   t:add(fcmd, cmd)
   t:add(fsize,msglen)
-  
+
   cmd=cmd:uint()
 
   local spec=specials[cmd]
@@ -449,7 +460,7 @@ local function decode (buf, pkt, root)
   return hlen+msglen
 end
 
-function ca.dissector (buf, pkt, root)
+local function real_dissector (buf, pkt, root)
 
   pkt.cols.protocol = ca.name
   pkt.cols.info:clear()
@@ -458,32 +469,35 @@ function ca.dissector (buf, pkt, root)
   local origbuf = buf
   local totalconsumed = 0
 
-  --print(pkt.number.." "..buf:len())
+  --print("frame "..pkt.number.." L="..pkt.len.." @"..pkt.desegment_offset.." len "..buf:len().." "..pkt.can_desegment)
 
   while buf:len()>0
   do
     local consumed = decode(buf,pkt,root)
-    --print("Consumed "..consumed)
 
     if consumed<0
     then
-      -- Wireshark documentation lists return negative as the prefered way
-      -- to indicate TCP reassembly.  As of version 1.2.11
-      -- this does not work for LUA disectors.  However, the pinfo
-      -- mechanism does.
-      --return consumed
+      --print("  last message is incomplete consumed "..totalconsumed.." need "..(-consumed))
       pkt.desegment_offset = totalconsumed
       pkt.desegment_len = -consumed
       return
-    elseif consumed<16
-    then
-      pkt.cols.info:preppend("[Incomplete] ")
-      break
     else
-      --print("Consuming "..consumed)
       totalconsumed = totalconsumed + consumed
       buf=buf(consumed):tvb()
     end
+  end
+end
+
+
+function ca.dissector (buf, pkt, root)
+  local ok, ret = pcall(real_dissector, buf, pkt, root)
+  if ok
+  then
+    return ret
+  else
+    -- wireshark/tshark does not exactly advertise lua errors...
+    print("Lua Error: "..ret)
+    error(ret)
   end
 end
 
