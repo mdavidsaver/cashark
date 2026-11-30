@@ -625,6 +625,14 @@ local function parse_dbr (buf, pkt, t, dcount, data_type)
       sval = vrender(buf(offset, vlen))
     elseif i==2 then
       sval = sval..", ..."
+    elseif i==3 and not t:referenced(valuefield) then
+      -- value treeitem is not shown, skip decode for faster loading
+      break
+    elseif i==128 then
+      -- wireshark will crash if asked to note 1M treeitems!
+      -- stop early
+      t:add_expert_info(PI_COMMENTS_GROUP, PI_NOTE, "elide remaining elements")
+      break
     end
     t:add(valuefield, buf(offset, vlen))
     offset = offset + vlen
