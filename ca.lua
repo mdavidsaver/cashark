@@ -115,6 +115,9 @@ local rights = {
   [3] = "RW"
 }
 
+-- External fields
+local f_tcp_stream = Field.new("tcp.stream")
+
 -- Data fields
 local status = ProtoField.int16("ca.data.status", "Status", base.DEC)
 local severity = ProtoField.int16("ca.data.severity", "Severity", base.DEC)
@@ -490,9 +493,13 @@ local function real_dissector (buf, pkt, root)
   end
 end
 
+local function justshowmeastacktracealready(err)
+  local tb = (debug and debug.traceback and debug.traceback("",2)) or "no stack for you :("
+  return tostring(err) .. tostring(tb)
+end
 
 function ca.dissector (buf, pkt, root)
-  local ok, ret = pcall(real_dissector, buf, pkt, root)
+  local ok, ret = xpcall(real_dissector, justshowmeastacktracealready, buf, pkt, root)
   if ok
   then
     return ret
@@ -508,6 +515,48 @@ utbl:add(5064, ca)
 utbl:add(5065, ca)
 local ttbl = DissectorTable.get("tcp.port")
 ttbl:add(5064, ca)
+
+-- per-TCP connection state tracking...
+-- HACK: neither this map, not the ID numbers referenced through it are cleaned.
+--       Known CA implementations either allocate ID numbers sequentially, or randomly.
+--       My assumption is that wireshark will not run long enough for any ID
+--       numbers to be reused.
+local ca_circuits = {}
+
+local CircuitState = {}
+
+function CircuitState:new()
+  o = {}
+  setmetatable(o, self)
+  self.__index = self
+  o.bycid = {}
+  o.bysid = {}
+  o.byioid = {}
+  o.bysub = {}
+  return o
+end
+
+function CircuitState:pvname(context, t, buf)
+  local name = self["by"..context][buf:uint()]
+  if name ~= nil
+  then
+    t:add(fpv, buf, name):set_generated()
+  end
+  return name
+end
+
+-- get per-TCP connection table
+local function get_circuit()
+  local tcp = f_tcp_stream().value
+  local st = ca_circuits[tcp]
+  if st == nil
+  then
+    -- track PV name associated with each identify type
+    st = CircuitState:new()
+    ca_circuits[tcp] = st
+  end
+  return st
+end
 
 local function caversion (buf, pkt, t, hlen, msglen, dcount)
   t:add(fver, buf(6,2))
@@ -554,36 +603,51 @@ local function casearch (buf, pkt, t, hlen, msglen, dcount)
 end
 
 local function cacreatechan (buf, pkt, t, hlen, msglen, dcount)
+  local cid = buf(8,4)
+  local sid = buf(12,4)
   if msglen==0
   then
     -- server message
     t:add(fdtype,buf(4,2))
     t:add(fcnt, dcount)
-    t:add(fcid , buf(8,4))
-    t:add(fsid , buf(12,4))
-    pkt.cols.info:append("Create Reply(cid="..buf(8,4):uint()..", sid="..buf(12,4):uint().."), ")
+    t:add(fcid , cid)
+    t:add(fsid , sid)
+    local state = get_circuit()
+    local pvname = state:pvname("cid", t, cid)
+    if pvname ~= nil
+    then
+      -- associate name across CID -> SID
+      state.bysid[sid:uint()] = pvname
+    end
+    pkt.cols.info:append("Create Reply('"..(pvname or "?").."', cid="..buf(8,4):uint()..", sid="..buf(12,4):uint().."), ")
   else
     -- client message
-    t:add(fcid , buf(8,4))
-    t:add(fver , buf(12,4))
-    t:add(fpv, buf(hlen,msglen))
-    local pvname=buf(hlen,msglen):string()
+    local pv = buf(hlen,msglen)
+    t:add(fcid , cid)
+    t:add(fver , sid)
+    t:add(fpv, pv)
+    local pvname = pv:string()
     pkt.cols.info:append("Create Request('"..pvname)
-    pkt.cols.info:append("', cid="..buf(8,4):uint().."), ")
+    pkt.cols.info:append("', cid="..cid:uint().."), ")
+    get_circuit().bycid[cid:uint()] = pvname
   end
 end
 
 local function carights (buf, pkt, t, hlen, msglen, dcount)
-  t:add(fcid , buf(8,4))
+  local cid = buf(8,4)
+  t:add(fcid , cid)
   t:add(fright , buf(12,4))
   local rt = rights[buf(12,4):uint()] or "??"
-  pkt.cols.info:append("Rights(cid="..buf(8,4):uint()..", "..rt.."), ")
+  local pvname = get_circuit():pvname("cid", t, cid)
+  pkt.cols.info:append("Rights('"..(pvname or "?").."', cid="..buf(8,4):uint()..", "..rt.."), ")
 end
 
 local function cacleanchan (buf, pkt, t, hlen, msglen, dcount)
+  local cid = buf(12,4)
   t:add(fsid, buf(8,4))
-  t:add(fcid, buf(12,4))
-  pkt.cols.info:append("Clear Channel(cid="..buf(12,4):uint()..", sid="..buf(8,4):uint().."), ")
+  t:add(fcid , cid)
+  local pvname = get_circuit():pvname("cid", t, cid)
+  pkt.cols.info:append("Clear Channel('"..(pvname or "?").."', cid="..buf(12,4):uint()..", sid="..buf(8,4):uint().."), ")
 end
 
 -- process buffer as DBR data
@@ -641,38 +705,56 @@ local function parse_dbr (buf, pkt, t, dcount, data_type)
 end
 
 local function careadnotify (buf, pkt, t, hlen, msglen, dcount)
+  local state = get_circuit()
   local data_type = buf(4,2)
+  local ioid = buf(12,4)
   t:add(fdtype, data_type)
   t:add(fcnt, dcount)
-  t:add(fioid, buf(12,4))
+  t:add(fioid, ioid)
   if msglen==0 and dcount~=0
   then
     -- client message (request)
-    t:add(fsid , buf(8,4))
-    pkt.cols.info:append("Read Request(sid="..buf(8,4):uint()..", ioid="..buf(12,4):uint().."), ")
+    local sid = buf(8,4)
+    t:add(fsid , sid)
+    local pvname = get_circuit():pvname("sid", t, sid)
+    if pvname ~= nil
+    then
+      state.byioid[ioid:uint()] = pvname
+    end
+    pkt.cols.info:append("Read Request('"..(pvname or "?").."', sid="..buf(8,4):uint()..", ioid="..ioid:uint().."), ")
   else
     -- server message (reply)
     t:add(feca , buf(8,4))
     local sval = parse_dbr(buf(hlen, msglen), pkt, t, dcount:uint(), data_type:uint())
-    pkt.cols.info:append("Read Reply(ioid="..buf(12,4):uint()..", value=["..sval.."]), ")
+    local pvname = get_circuit():pvname("ioid", t, ioid)
+    pkt.cols.info:append("Read Reply('"..(pvname or "?").."', ioid="..ioid:uint()..", value=["..sval.."]), ")
   end
 end
 
 local function cawritenotify (buf, pkt, t, hlen, msglen, dcount)
+  local state = get_circuit()
   local data_type = buf(4,2)
   t:add(fdtype, data_type)
   t:add(fcnt, dcount)
-  t:add(fioid, buf(12,4))
+  local ioid = buf(12,4)
+  t:add(fioid, ioid)
   if msglen==0 and dcount~=0
   then
     -- server message (reply)
     t:add(feca , buf(8,4))
-    pkt.cols.info:append("Write Reply(ioid="..buf(12,4):uint().."), ")
+    local pvname = get_circuit():pvname("ioid", t, ioid)
+    pkt.cols.info:append("Write Reply('"..(pvname or "?").."', ioid="..buf(12,4):uint().."), ")
   else
     -- client message (request)
-    t:add(fsid , buf(8,4))
+    local sid = buf(8,4)
+    t:add(fsid , sid)
+    local pvname = get_circuit():pvname("sid", t, sid)
+    if pvname ~= nil
+    then
+      state.byioid[ioid:uint()] = pvname
+    end
     local sval = parse_dbr(buf(hlen, msglen), pkt, t, dcount:uint(), data_type:uint())
-    pkt.cols.info:append("Write Request(sid="..buf(8,4):uint()..", ioid="..buf(12,4):uint()..", value=["..sval.."]), ")
+    pkt.cols.info:append("Write Request('"..(pvname or "?").."', sid="..buf(8,4):uint()..", ioid="..buf(12,4):uint()..", value=["..sval.."]), ")
   end
 end
 
@@ -681,41 +763,57 @@ local function cawrite (buf, pkt, t, hlen, msglen, dcount)
   local data_type = buf(4,2)
   t:add(fdtype, data_type)
   t:add(fcnt, dcount)
-  t:add(fioid, buf(12,4))
-  t:add(fsid , buf(8,4))
+  local ioid = buf(12,4)
+  t:add(fioid, ioid)
+  local sid = buf(8,4)
+  t:add(fsid , sid)
+  local state = get_circuit()
+  local pvname = state:pvname("sid", t, sid)
+  if pvname ~= nil
+  then
+    state.byioid[ioid:uint()] = pvname
+  end
   local sval = parse_dbr(buf(hlen, msglen), pkt, t, dcount:uint(), data_type:uint())
-  pkt.cols.info:append("Write(sid="..buf(8,4):uint()..", ioid="..buf(12,4):uint()..", value=["..sval.."]), ")
+  pkt.cols.info:append("Write('"..(pvname or "?").."', sid="..buf(8,4):uint()..", ioid="..buf(12,4):uint()..", value=["..sval.."]), ")
 end
 
 local function caevent (buf, pkt, t, hlen, msglen, dcount)
   local data_type = buf(4,2)
   t:add(fdtype, data_type)
   t:add(fcnt, dcount)
-  t:add(fsub, buf(12,4))
+  local subid = buf(12,4)
+  t:add(fsub, subid)
   if msglen==16
   then
     if buf(16,4):uint()==0 and buf(20,4):uint()==0 and buf(24,4):uint()==0 and buf(28,2):uint()<256
     then
       -- ok, so *probably* a new subscription...
-      t:add(fsid , buf(8,4))
+      local sid = buf(8,4)
+      t:add(fsid , sid)
+      local state = get_circuit()
+      local pvname = state:pvname("sid", t, sid)
+      if pvname ~= nil then
+        state.bysub[subid:uint()] = pvname
+      end
       local m = t:add(fmask, buf(28,2))
       m:add(fmask_val, buf(28,2))
       m:add(fmask_log, buf(28,2))
       m:add(fmask_alm, buf(28,2))
       m:add(fmask_prp, buf(28,2))
-      pkt.cols.info:append("Event Add(sid="..buf(8,4):uint()..", sub="..buf(12,4):uint()..", mask="..buf(28,2):uint().."), ")
+      pkt.cols.info:append("Event Add('"..(pvname or "?").."', sid="..buf(8,4):uint()..", sub="..subid:uint()..", mask="..buf(28,2):uint().."), ")
       return
     end
   end
+  local pvname = get_circuit():pvname("sub", t, subid)
   -- a data update
   t:add(feca , buf(8,4))
   if msglen==0
   then
     -- the last monitor update after subscription cancel
-    pkt.cols.info:append("Event Final(sub="..buf(12,4):uint().."), ")
+    pkt.cols.info:append("Event Final('"..(pvname or "?").."', sub="..subid:uint().."), ")
   else
     local sval = parse_dbr(buf(hlen, msglen), pkt, t, dcount:uint(), data_type:uint())
-    pkt.cols.info:append("Event(sub="..buf(12,4):uint()..", value=["..sval.."]), ")
+    pkt.cols.info:append("Event('"..(pvname or "?").."', sub="..subid:uint()..", value=["..sval.."]), ")
   end
 end
 
